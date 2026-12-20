@@ -13,10 +13,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Unzip project kalau masih berupa zip
+        run: |
+          if [ -z "$(find . -maxdepth 3 -name settings.gradle.kts -not -path './.git/*')" ]; then
+            for z in $(find . -maxdepth 1 -name '*.zip'); do
+              echo "Unzip $z"
+              unzip -q -o "$z" -d extracted
+            done
+          fi
+
       - name: Cari folder project (yang ada settings.gradle.kts)
         id: find
         run: |
-          FILE=$(find . -maxdepth 3 -name settings.gradle.kts -not -path "*/.git/*" | head -n 1)
+          FILE=$(find . -maxdepth 4 -name settings.gradle.kts -not -path "*/.git/*" | head -n 1)
           if [ -z "$FILE" ]; then
             echo "settings.gradle.kts tidak ditemukan. Struktur repo:"
             find . -maxdepth 3 -not -path "./.git/*"
