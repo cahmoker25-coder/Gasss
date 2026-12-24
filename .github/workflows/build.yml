@@ -1,0 +1,115 @@
+name: Build APK
+
+on:
+  push:
+    paths: ['**.zip', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ekstrak ZIP
+        run: |
+          # pakai zip yang paling terakhir diupload
+          ZIP=$(git -c core.quotepath=false log --diff-filter=AMR --name-only --pretty=format: -- '*.zip' | while read -r f; do if [ -f "$f" ]; then echo "$f"; break; fi; done)
+          test -n "$ZIP" || { echo "Tidak ada file zip di repo"; exit 1; }
+          echo "Pakai: $ZIP"
+          mkdir -p "$RUNNER_TEMP/src" && unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+          F=$(find "$RUNNER_TEMP/src" \( -name pubspec.yaml -o -name package.json -o -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/node_modules/*' | awk '{print length($0) " " $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          test -n "$F" || { echo "Project tidak dikenali"; exit 1; }
+          DIR=$(dirname "$F")
+          case "$F" in
+            */pubspec.yaml) TYPE=flutter ;;
+            */package.json) TYPE=rn ;;
+            *) TYPE=native ;;
+          esac
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          echo "TYPE=$TYPE" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v5
+        if: env.TYPE == 'native'
+        with:
+          gradle-version: '8.7'
+
+      - name: Build native
+        if: env.TYPE == 'native'
+        run: |
+          cd "$DIR"
+          if [ -f gradlew ]; then bash gradlew assembleRelease; else gradle assembleRelease; fi
+
+      - uses: subosito/flutter-action@v2
+        if: env.TYPE == 'flutter'
+        with:
+          channel: stable
+
+      - name: Build Flutter
+        if: env.TYPE == 'flutter'
+        run: |
+          cd "$DIR"
+          if [ ! -d android ]; then
+            PKG=$(cat rt-package.txt 2>/dev/null || echo com.contoh.app)
+            APP=$(sed -n 's/^name: *//p' pubspec.yaml | head -n 1)
+            flutter create --platforms=android --project-name "$APP" --org "${PKG%.*}" .
+            sed -i "s/applicationId = \".*\"/applicationId = \"$PKG\"/; s/applicationId \".*\"/applicationId \"$PKG\"/" android/app/build.gradle* 
+          fi
+          flutter pub get
+          flutter build apk --release
+
+      - uses: actions/setup-node@v5
+        if: env.TYPE == 'rn'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build React Native
+        if: env.TYPE == 'rn'
+        run: |
+          cd "$DIR"
+          if [ ! -d android ]; then
+            PKG=$(node -p "require('./package.json').rtPackage || 'com.contoh.app'")
+            NAME=RtApp
+            npx --yes @react-native-community/cli@latest init $NAME --directory "$RUNNER_TEMP/rn" --package-name "$PKG" --skip-git-init --install-pods false
+            cp App.tsx "$RUNNER_TEMP/rn/App.tsx"
+            if [ -f signing.p12 ]; then cp signing.p12 "$RUNNER_TEMP/rn/"; fi
+            cd "$RUNNER_TEMP/rn"
+            echo "DIR=$RUNNER_TEMP/rn" >> "$GITHUB_ENV"
+          else
+            npm install
+          fi
+          cd android && bash gradlew assembleRelease
+
+      - name: Tanda tangani APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          KEY=$(find "$DIR" -maxdepth 3 \( -name signing.p12 -o -path '*/signing/*.p12' \) | head -n 1)
+          mkdir -p out
+          find "$DIR" -name '*.apk' -path '*release*' > apks.txt
+          test -s apks.txt || { echo "APK tidak ditemukan"; exit 1; }
+          while read -r APK; do
+            NAME=$(basename "$APK" .apk | sed 's/-unsigned//')
+            if [ -n "$KEY" ]; then
+              case "$(basename "$KEY")" in
+                rtfiles.p12|signing.p12) ALIAS=rtfiles; PASS=rtfiles123 ;;
+              esac
+              "$BT/zipalign" -f 4 "$APK" aligned.apk
+              "$BT/apksigner" sign --ks "$KEY" --ks-type PKCS12 --ks-key-alias "${ALIAS:-rtfiles}" --ks-pass "pass:${PASS:-rtfiles123}" --out "out/$NAME.apk" aligned.apk
+            else
+              cp "$APK" "out/$NAME.apk"
+            fi
+          done < apks.txt
+          rm -f out/*.idsig
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: APK
+          path: out/*.apk
+          if-no-files-found: error
